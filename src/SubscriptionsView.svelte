@@ -152,7 +152,9 @@
 
   // Get current date for SQL queries (avoids ICU extension dependency)
   function getCurrentDate(): string {
-    return new Date().toISOString().split('T')[0];
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   }
 
   function getYearStart(): string {
@@ -217,6 +219,7 @@ merchant_intervals AS (
     merchant,
     amount,
     transaction_date,
+    prev_date,
     DATEDIFF('day', prev_date, transaction_date) as interval_days
   FROM merchant_transactions
   WHERE prev_date IS NOT NULL
@@ -239,7 +242,7 @@ merchant_stats AS (
     AVG(mi.interval_days) as avg_interval,
     STDDEV(mi.interval_days) as stddev_interval,
     MAX(mi.transaction_date) as last_charge,
-    MIN(mi.transaction_date) as first_charge,
+    MIN(mi.prev_date) as first_charge,
     COALESCE(MAX(ys.ytd_total), 0) as ytd_cost,
     DATEDIFF('day', MAX(mi.transaction_date), ?::DATE) as days_since_last
   FROM merchant_intervals mi
@@ -334,7 +337,7 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
               COUNT(*) + 1 as occurrence_count,
               AVG(interval_days) as avg_interval,
               MAX(transaction_date) as last_charge,
-              MIN(transaction_date) as first_charge,
+              MIN(prev_date) as first_charge,
               DATEDIFF('day', MAX(transaction_date), ?::DATE) as days_since_last
             FROM with_intervals
             GROUP BY merchant_key
@@ -511,8 +514,13 @@ ORDER BY transaction_date DESC`
     return sdk.currency.format(amount);
   }
 
+  // "2026-04-01" alone would be read as midnight in London: still March 31 in America.
+  function parseDate(value: string): Date {
+    return new Date(value.length === 10 ? `${value}T00:00:00` : value);
+  }
+
   function formatDate(dateStr: string): string {
-    return new Date(dateStr).toLocaleDateString("en-US", {
+    return parseDate(dateStr).toLocaleDateString("en-US", {
       month: "short",
       day: "numeric",
       year: "numeric",
