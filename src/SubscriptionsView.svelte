@@ -656,6 +656,7 @@ ORDER BY transaction_date DESC`
           <span class="hidden-badge">{hiddenCount} hidden</span>
         {/if}
       {/if}
+      <CurrencyTabs {currencies} current={currency} onchoose={chooseCurrency} />
       <div class="header-spacer"></div>
       <button class="settings-btn" onclick={() => showSettings = true} title="Settings">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -667,8 +668,6 @@ ORDER BY transaction_date DESC`
         Refresh
       </button>
     </div>
-
-    <CurrencyTabs {currencies} current={currency} onchoose={chooseCurrency} />
 
     {#if !isLoading && subscriptions.length > 0}
       <div class="hero-cards">
