@@ -36,6 +36,13 @@ Note: The plugin does NOT store subscription details (name, amount, frequency). 
 - Calculates subscription patterns dynamically
 - Only persists which subscriptions the user has hidden
 
+## Currencies
+
+Accounts can have different currencies, and there are no exchange rates. So the view shows
+one currency at a time, with a switch that's only there if there are several
+(`src/currencies.ts`, `src/CurrencyTabs.svelte`). The same
+amount in two currencies is two subscriptions.
+
 ## How Detection Works
 
 The plugin analyzes transaction history to find recurring patterns:
