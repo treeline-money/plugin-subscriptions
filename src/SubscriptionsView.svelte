@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import type { PluginSDK } from "@treeline-money/plugin-sdk";
+  import CurrencyTabs from "./CurrencyTabs.svelte";
+  import { loadCurrencies } from "./currencies";
 
   interface Props {
     sdk: PluginSDK;
@@ -24,6 +26,11 @@
     is_manual: boolean; // True if added via tag, not auto-detected
   }
 
+  type PluginSettings = {
+    subscriptionTag?: string;
+    currency?: string;
+  };
+
   interface HiddenSubscription {
     merchant_key: string;
   }
@@ -44,6 +51,11 @@
   let isLoadingTransactions = $state(false);
   let subscriptionTag = $state("subscriptions"); // Default tag for manual subscriptions
   let showSettings = $state(false);
+
+  // The same amount in another currency is another subscription.
+  let currencies = $state<string[]>([]);
+  let chosenCurrency = $state<string | null>(null);
+  let currency = $derived(currencies.find(c => c === chosenCurrency) ?? currencies[0]);
 
   // Refs
   let containerEl = $state<HTMLDivElement | null>(null);
@@ -117,18 +129,35 @@
 
   async function loadSettings() {
     try {
-      const saved = await sdk.settings.get("subscriptionTag");
-      if (saved && typeof saved === "string") {
-        subscriptionTag = saved;
+      const saved = await sdk.settings.get<PluginSettings>();
+      if (typeof saved.subscriptionTag === "string") {
+        subscriptionTag = saved.subscriptionTag;
+      }
+      if (saved.currency) {
+        chosenCurrency = saved.currency;
       }
     } catch (e) {
       // Use default
     }
   }
 
+  // They're saved as a whole.
+  async function storeSettings() {
+    const settings: PluginSettings = { subscriptionTag };
+    if (chosenCurrency) settings.currency = chosenCurrency;
+    await sdk.settings.set(settings);
+  }
+
+  async function chooseCurrency(chosen: string) {
+    chosenCurrency = chosen;
+    cursorIndex = 0;
+    await detectSubscriptions();
+    await storeSettings();
+  }
+
   async function saveSettings() {
     try {
-      await sdk.settings.set("subscriptionTag", subscriptionTag);
+      await storeSettings();
       sdk.toast.success("Settings saved");
       showSettings = false;
       // Reload with new tag
@@ -166,7 +195,8 @@
   // Groups by amount + fuzzy description matching to handle merchant name variations
   // (e.g., "Netflix.com Los Gatos CA" vs "NETFLIX.COM NETFLIX.COM CA")
   // Note: Uses parameter placeholders for dates to avoid ICU extension dependency
-  const SUBSCRIPTION_SQL = `WITH base_transactions AS (
+  function subscriptionSql(inCurrency: string): string {
+    return `WITH base_transactions AS (
   SELECT
     ROUND(amount, 2) as norm_amount,
     UPPER(description) as upper_desc,
@@ -176,7 +206,7 @@
   FROM transactions
   WHERE amount < 0
     AND description IS NOT NULL
-    AND description != ''
+    AND description != ''${inCurrency}
 ),
 -- For each amount, find the earliest description as the "canonical" one
 canonical_merchants AS (
@@ -255,15 +285,22 @@ merchant_stats AS (
 )
 SELECT * FROM merchant_stats
 ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
+  }
+
+  // Nothing if there's only one, so that it's as simple as it can be.
+  function inCurrency(): string {
+    return currencies.length > 1 ? `\n    AND currency = '${currency.replace(/'/g, "''")}'` : "";
+  }
 
   async function detectSubscriptions() {
     isLoading = true;
     try {
+      currencies = await loadCurrencies(sdk, "transactions");
       // Auto-detected subscriptions
       // Pass current date as parameters to avoid ICU extension dependency
       const today = getCurrentDate();
       const yearStart = getYearStart();
-      const rows = await sdk.query<any>(SUBSCRIPTION_SQL, [yearStart, today]);
+      const rows = await sdk.query<any>(subscriptionSql(inCurrency()), [yearStart, today]);
 
       const autoDetected: Subscription[] = rows.map((row: any) => {
         const merchant = row[0] as string || "";
@@ -321,7 +358,7 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
               LAG(transaction_date) OVER (PARTITION BY UPPER(description) ORDER BY transaction_date) as prev_date
             FROM transactions
             WHERE amount < 0
-              AND list_contains(tags, ?)
+              AND list_contains(tags, ?)${inCurrency()}
           ),
           with_intervals AS (
             SELECT *,
@@ -349,7 +386,7 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
             FROM transactions
             WHERE amount < 0
               AND list_contains(tags, ?)
-              AND transaction_date >= ?::DATE
+              AND transaction_date >= ?::DATE${inCurrency()}
             GROUP BY UPPER(description)
           )
           SELECT
@@ -478,7 +515,7 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
       const rows = await sdk.query<any>(`
         SELECT transaction_date, amount
         FROM transactions
-        WHERE description = ?
+        WHERE description = ?${inCurrency()}
         ORDER BY transaction_date DESC
         LIMIT 15
       `, [merchant]);
@@ -498,20 +535,20 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
     sdk.openView("query", {
       initialQuery: `SELECT transaction_date, description, amount, tags
 FROM transactions
-WHERE description = '${escapedMerchant}'
+WHERE description = '${escapedMerchant}'${inCurrency()}
 ORDER BY transaction_date DESC`
     });
   }
 
   function viewSQL() {
     sdk.openView("query", {
-      initialQuery: SUBSCRIPTION_SQL
+      initialQuery: subscriptionSql(inCurrency())
     });
   }
 
   // Formatting
   function formatCurrency(amount: number): string {
-    return sdk.currency.format(amount);
+    return sdk.currency.format(amount, currency);
   }
 
   // "2026-04-01" alone would be read as midnight in London: still March 31 in America.
@@ -630,6 +667,8 @@ ORDER BY transaction_date DESC`
         Refresh
       </button>
     </div>
+
+    <CurrencyTabs {currencies} current={currency} onchoose={chooseCurrency} />
 
     {#if !isLoading && subscriptions.length > 0}
       <div class="hero-cards">
