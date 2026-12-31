@@ -24,6 +24,7 @@
     days_since_last: number;
     is_stale: boolean;
     is_manual: boolean; // True if added via tag, not auto-detected
+    descriptions: string[]; // How the bank writes it. Empty if it's only there because of the tag.
   }
 
   type PluginSettings = {
@@ -51,6 +52,7 @@
   let isLoadingTransactions = $state(false);
   let subscriptionTag = $state("subscriptions"); // Default tag for manual subscriptions
   let showSettings = $state(false);
+  let tagField = $state(""); // Becomes the tag with Save
 
   // The same amount in another currency is another subscription.
   let currencies = $state<string[]>([]);
@@ -90,7 +92,7 @@
 
   let staleCount = $derived(staleSubscriptions.length);
 
-  let hiddenCount = $derived(hiddenMerchantKeys.size);
+  let hiddenCount = $derived(subscriptions.filter(s => hiddenMerchantKeys.has(s.merchant_key)).length);
 
   let totalAnnualCost = $derived(
     activeSubscriptions.reduce((sum, s) => sum + s.annual_cost, 0)
@@ -157,6 +159,7 @@
 
   async function saveSettings() {
     try {
+      subscriptionTag = tagField.trim();
       await storeSettings();
       sdk.toast.success("Settings saved");
       showSettings = false;
@@ -239,8 +242,10 @@ merchant_transactions AS (
     description as merchant,
     amount,
     transaction_date,
-    LAG(transaction_date) OVER (PARTITION BY merchant_group, norm_amount ORDER BY transaction_date) as prev_date
+    LAG(transaction_date) OVER charges as prev_date,
+    LAG(description) OVER charges as prev_merchant
   FROM grouped_transactions
+  WINDOW charges AS (PARTITION BY merchant_group, norm_amount ORDER BY transaction_date)
 ),
 merchant_intervals AS (
   SELECT
@@ -250,6 +255,7 @@ merchant_intervals AS (
     amount,
     transaction_date,
     prev_date,
+    prev_merchant,
     DATEDIFF('day', prev_date, transaction_date) as interval_days
   FROM merchant_transactions
   WHERE prev_date IS NOT NULL
@@ -265,16 +271,17 @@ ytd_spending AS (
 ),
 merchant_stats AS (
   SELECT
-    FIRST(mi.merchant) as merchant,
+    ARG_MAX(mi.merchant, mi.transaction_date) as merchant,
     mi.merchant_group as merchant_key,
     AVG(ABS(mi.amount)) as avg_amount,
     COUNT(*) + 1 as occurrence_count,
-    AVG(mi.interval_days) as avg_interval,
+    MEDIAN(mi.interval_days) as avg_interval, -- a skipped month doesn't make it quarterly
     STDDEV(mi.interval_days) as stddev_interval,
     MAX(mi.transaction_date) as last_charge,
     MIN(mi.prev_date) as first_charge,
     COALESCE(MAX(ys.ytd_total), 0) as ytd_cost,
-    DATEDIFF('day', MAX(mi.transaction_date), ?::DATE) as days_since_last
+    DATEDIFF('day', MAX(mi.transaction_date), ?::DATE) as days_since_last,
+    LIST_DISTINCT(LIST(mi.merchant) || LIST(mi.prev_merchant)) as descriptions
   FROM merchant_intervals mi
   LEFT JOIN ytd_spending ys ON mi.merchant_group = ys.merchant_group AND mi.norm_amount = ys.norm_amount
   GROUP BY mi.merchant_group, mi.norm_amount
@@ -292,8 +299,17 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
     return currencies.length > 1 ? `\n    AND currency = '${currency.replace(/'/g, "''")}'` : "";
   }
 
+  function howOften(days: number): [frequency: string, timesAYear: number] {
+    if (days <= 8) return ["weekly", 52];
+    if (days <= 16) return ["bi-weekly", 26];
+    if (days <= 35) return ["monthly", 12];
+    if (days <= 100) return ["quarterly", 4];
+    if (days <= 200) return ["semi-annual", 2];
+    return ["annual", 1];
+  }
+
   async function detectSubscriptions() {
-    isLoading = true;
+    isLoading = subscriptions.length === 0; // What's there stays until there's something new
     try {
       currencies = await loadCurrencies(sdk, "transactions");
       // Auto-detected subscriptions
@@ -314,14 +330,7 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
         const days_since_last = row[9] as number;
 
         const intervalDays = Math.round(avg_interval);
-        let frequency = "unknown";
-
-        if (intervalDays <= 8) frequency = "weekly";
-        else if (intervalDays <= 16) frequency = "bi-weekly";
-        else if (intervalDays <= 35) frequency = "monthly";
-        else if (intervalDays <= 100) frequency = "quarterly";
-        else if (intervalDays <= 200) frequency = "semi-annual";
-        else frequency = "annual";
+        const [frequency, timesAYear] = howOften(intervalDays);
 
         // Consider stale if no charge in 2x the expected interval (or 90 days min)
         const staleThreshold = Math.max(intervalDays * 2, 90);
@@ -334,13 +343,14 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
           frequency,
           interval_days: intervalDays,
           occurrence_count,
-          annual_cost: Math.round(avg_amount * (365 / intervalDays) * 100) / 100,
+          annual_cost: Math.round(avg_amount * timesAYear * 100) / 100,
           ytd_cost: Math.round(ytd_cost * 100) / 100,
           last_charge,
           first_charge,
           days_since_last,
           is_stale,
           is_manual: false,
+          descriptions: (row[10] as string[]) || [merchant],
         };
       });
 
@@ -372,7 +382,7 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
               FIRST(merchant) as merchant,
               AVG(amount) as avg_amount,
               COUNT(*) + 1 as occurrence_count,
-              AVG(interval_days) as avg_interval,
+              MEDIAN(interval_days) as avg_interval,
               MAX(transaction_date) as last_charge,
               MIN(prev_date) as first_charge,
               DATEDIFF('day', MAX(transaction_date), ?::DATE) as days_since_last
@@ -416,14 +426,7 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
           const days_since_last = row[8] as number;
 
           const intervalDays = Math.round(avg_interval);
-          let frequency = "unknown";
-
-          if (intervalDays <= 8) frequency = "weekly";
-          else if (intervalDays <= 16) frequency = "bi-weekly";
-          else if (intervalDays <= 35) frequency = "monthly";
-          else if (intervalDays <= 100) frequency = "quarterly";
-          else if (intervalDays <= 200) frequency = "semi-annual";
-          else frequency = "annual";
+          const [frequency, timesAYear] = howOften(intervalDays);
 
           const staleThreshold = Math.max(intervalDays * 2, 90);
           const is_stale = days_since_last > staleThreshold;
@@ -435,13 +438,14 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
             frequency,
             interval_days: intervalDays,
             occurrence_count,
-            annual_cost: Math.round(avg_amount * (365 / intervalDays) * 100) / 100,
+            annual_cost: Math.round(avg_amount * timesAYear * 100) / 100,
             ytd_cost: Math.round(ytd_cost * 100) / 100,
             last_charge,
             first_charge,
             days_since_last,
             is_stale,
             is_manual: true,
+            descriptions: [],
           };
         });
       }
@@ -509,16 +513,25 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
     }
   }
 
-  async function loadRecentTransactions(merchant: string) {
+  // The charges a subscription was found in: the same ones that are counted
+  function chargesOf(sub: Subscription): { where: string; params: string[] } {
+    const same = sub.descriptions.length > 0
+      ? { where: `description IN (${sub.descriptions.map(() => "?").join(", ")}) AND ROUND(amount, 2) = -${sub.amount}`, params: sub.descriptions }
+      : { where: "UPPER(description) = ? AND amount < 0", params: [sub.merchant_key] };
+    return { ...same, where: `${same.where}${inCurrency()}` };
+  }
+
+  async function loadRecentTransactions(sub: Subscription) {
     isLoadingTransactions = true;
     try {
+      const { where, params } = chargesOf(sub);
       const rows = await sdk.query<any>(`
         SELECT transaction_date, amount
         FROM transactions
-        WHERE description = ?${inCurrency()}
+        WHERE ${where}
         ORDER BY transaction_date DESC
         LIMIT 15
-      `, [merchant]);
+      `, params);
       recentTransactions = rows.map((row: any) => ({
         date: row[0] as string,
         amount: row[1] as number,
@@ -530,19 +543,25 @@ ORDER BY avg_amount * (365.0 / avg_interval) DESC`;
     }
   }
 
-  function viewTransactionsInQuery(merchant: string) {
-    const escapedMerchant = merchant.replace(/'/g, "''");
+  function quoted(text: string): string {
+    return `'${text.replace(/'/g, "''")}'`;
+  }
+
+  function viewTransactionsInQuery(sub: Subscription) {
+    const { where, params } = chargesOf(sub);
+    const left = [...params];
     sdk.openView("query", {
       initialQuery: `SELECT transaction_date, description, amount, tags
 FROM transactions
-WHERE description = '${escapedMerchant}'${inCurrency()}
+WHERE ${where.replace(/\?/g, () => quoted(left.shift()!))}
 ORDER BY transaction_date DESC`
     });
   }
 
   function viewSQL() {
+    const days = [getYearStart(), getCurrentDate()];
     sdk.openView("query", {
-      initialQuery: subscriptionSql(inCurrency())
+      initialQuery: subscriptionSql(inCurrency()).replace(/\?::DATE/g, () => `DATE ${quoted(days.shift()!)}`)
     });
   }
 
@@ -580,6 +599,7 @@ ORDER BY transaction_date DESC`
       return;
     }
 
+    if (e.metaKey || e.ctrlKey || e.altKey) return; // Those belong to the app
     const sub = selectedSubscription;
 
     switch (e.key) {
@@ -596,7 +616,7 @@ ORDER BY transaction_date DESC`
       case "Enter":
         if (sub) {
           e.preventDefault();
-          viewTransactionsInQuery(sub.merchant);
+          viewTransactionsInQuery(sub);
         }
         break;
       case "h":
@@ -629,7 +649,7 @@ ORDER BY transaction_date DESC`
   // Load recent transactions when selection changes
   $effect(() => {
     if (selectedSubscription) {
-      loadRecentTransactions(selectedSubscription.merchant);
+      loadRecentTransactions(selectedSubscription);
     } else {
       recentTransactions = [];
     }
@@ -658,7 +678,7 @@ ORDER BY transaction_date DESC`
       {/if}
       <CurrencyTabs {currencies} current={currency} onchoose={chooseCurrency} />
       <div class="header-spacer"></div>
-      <button class="settings-btn" onclick={() => showSettings = true} title="Settings">
+      <button class="settings-btn" onclick={() => { tagField = subscriptionTag; showSettings = true; }} title="Settings">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="12" cy="12" r="3"/>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -771,7 +791,7 @@ ORDER BY transaction_date DESC`
                   class:stale={sub.is_stale && !isHidden}
                   class:manual={sub.is_manual}
                   onclick={() => cursorIndex = i}
-                  ondblclick={() => viewTransactionsInQuery(sub.merchant)}
+                  ondblclick={() => viewTransactionsInQuery(sub)}
                 >
                   <td class="col-merchant">
                     <span class="merchant-name">{sub.merchant}</span>
@@ -861,7 +881,7 @@ ORDER BY transaction_date DESC`
                     </div>
                   {/each}
                 </div>
-                <button class="view-all-link" onclick={() => viewTransactionsInQuery(sub.merchant)}>
+                <button class="view-all-link" onclick={() => viewTransactionsInQuery(sub)}>
                   View all in Query Editor →
                 </button>
               {/if}
@@ -915,12 +935,12 @@ ORDER BY transaction_date DESC`
           <input
             type="text"
             class="setting-input"
-            bind:value={subscriptionTag}
+            bind:value={tagField}
             placeholder="subscriptions"
           />
         </label>
         <p class="setting-hint">
-          To manually add a subscription: Tag any transaction with "{subscriptionTag}" in the main Transactions view.
+          To manually add a subscription: Tag any transaction with "{tagField}" in the main Transactions view.
           Once you have 2+ charges with the same description and this tag, it will appear here.
         </p>
       </div>
@@ -973,7 +993,7 @@ ORDER BY transaction_date DESC`
     font-weight: 500;
     color: var(--accent-primary);
     padding: 2px 8px;
-    background: rgba(88, 166, 255, 0.1);
+    background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
     border-radius: 10px;
   }
 
@@ -991,7 +1011,7 @@ ORDER BY transaction_date DESC`
     font-weight: 500;
     color: var(--accent-warning, #f0a020);
     padding: 2px 8px;
-    background: rgba(240, 160, 32, 0.15);
+    background: color-mix(in srgb, var(--accent-warning) 15%, transparent);
     border-radius: 10px;
   }
 
@@ -1189,7 +1209,7 @@ ORDER BY transaction_date DESC`
   }
 
   .filter-toggle.active .toggle-label {
-    color: white;
+    color: var(--on-accent, white);
   }
 
   /* Main Content */
@@ -1285,7 +1305,7 @@ ORDER BY transaction_date DESC`
   }
 
   .table tbody tr.selected {
-    background: var(--bg-active, rgba(88, 166, 255, 0.1));
+    background: var(--bg-active, color-mix(in srgb, var(--accent-primary) 10%, transparent));
   }
 
   .table tbody tr.hidden {
@@ -1343,7 +1363,7 @@ ORDER BY transaction_date DESC`
     font-size: 10px;
     font-weight: 500;
     color: var(--accent-warning, #f0a020);
-    background: rgba(240, 160, 32, 0.15);
+    background: color-mix(in srgb, var(--accent-warning) 15%, transparent);
     padding: 2px 6px;
     border-radius: 4px;
     vertical-align: middle;
@@ -1438,8 +1458,8 @@ ORDER BY transaction_date DESC`
     gap: 6px;
     margin-top: var(--spacing-sm, 8px);
     padding: var(--spacing-sm, 8px);
-    background: rgba(240, 160, 32, 0.1);
-    border: 1px solid rgba(240, 160, 32, 0.3);
+    background: color-mix(in srgb, var(--accent-warning) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-warning) 30%, transparent);
     border-radius: 4px;
     font-size: 11px;
     color: var(--accent-warning, #f0a020);
@@ -1598,7 +1618,7 @@ ORDER BY transaction_date DESC`
     margin-left: 8px;
     padding: 2px 6px;
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
     border-radius: 3px;
     font-size: 9px;
     font-weight: 600;
@@ -1700,7 +1720,7 @@ ORDER BY transaction_date DESC`
 
   .btn.primary {
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   .btn.primary:hover {
