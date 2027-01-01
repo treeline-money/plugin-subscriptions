@@ -206,10 +206,17 @@
     description,
     amount,
     transaction_date
-  FROM transactions
+  FROM transactions t
   WHERE amount < 0
     AND description IS NOT NULL
     AND description != ''${inCurrency}
+    -- Not what only moves between your accounts, such as paying a credit card
+    AND NOT EXISTS (
+      SELECT 1 FROM transactions o
+      WHERE o.amount = -t.amount AND o.account_id <> t.account_id
+        AND o.currency IS NOT DISTINCT FROM t.currency
+        AND o.transaction_date BETWEEN t.transaction_date - INTERVAL 5 DAY AND t.transaction_date + INTERVAL 5 DAY
+    )
 ),
 -- For each amount, find the earliest description as the "canonical" one
 canonical_merchants AS (
